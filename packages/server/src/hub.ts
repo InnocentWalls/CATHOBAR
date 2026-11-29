@@ -2,6 +2,7 @@ import { networkInterfaces } from 'node:os';
 import type { WebSocket } from 'ws';
 import {
   isItemEnabledBySources,
+  isItemExpired,
   matchesMuteKeywords,
   type ActivityBucket,
   type AppConfig,
@@ -41,6 +42,7 @@ const MAX_RECENT_ITEMS = 120;
 const MAX_HISTORY_ITEMS = 120;
 const BUCKET_MS = 10_000;
 const MAX_BUCKETS = 48;
+const DEFAULT_BREAKING_ITEM_TTL_MS = 15 * 60_000;
 
 function normalizeTitleForDedupe(text: string): string {
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '').trim();
@@ -143,6 +145,9 @@ export class TickerHub {
     }
     if (!this.activityTimer) {
       this.activityTimer = setInterval(() => {
+        if (this.pruneExpiredItems()) {
+          this.broadcast({ type: 'items:sync', payload: [...this.items] });
+        }
         this.broadcast({ type: 'activity:update', payload: this.getActivityBuckets() });
       }, 5000);
     }
@@ -204,6 +209,7 @@ export class TickerHub {
   }
 
   getState(): ServerState {
+    this.pruneExpiredItems();
     return {
       config: this.configStore.get(),
       items: [...this.items],
@@ -343,7 +349,9 @@ export class TickerHub {
   }
 
   private applyUpdatedConfig(updated: AppConfig): AppConfig {
-    const pruned = this.pruneStaleItems(updated);
+    const prunedStale = this.pruneStaleItems(updated);
+    const prunedExpired = this.pruneExpiredItems();
+    const pruned = prunedStale || prunedExpired;
 
     this.updateStatus({
       id: 'webhook',
@@ -398,26 +406,28 @@ export class TickerHub {
 
   private handleIncomingItems(incoming: TickerItem[]): void {
     const config = this.configStore.get();
+    const now = Date.now();
     const fresh: TickerItem[] = [];
-    let replacedAny = false;
+    let replacedAny = this.pruneExpiredItems(now);
     const existingNormalized = new Set(
       this.items.filter((i) => !i.replaceKey).map((i) => normalizeTitleForDedupe(i.text)),
     );
 
-    for (const item of incoming) {
-      if (!isItemEnabledBySources(item, config.sources)) continue;
-      if (!item.oneShot && this.seenIds.has(item.id)) continue;
+    for (const rawItem of incoming) {
+      if (isItemExpired(rawItem, now)) continue;
+      if (!isItemEnabledBySources(rawItem, config.sources)) continue;
+      if (!rawItem.oneShot && this.seenIds.has(rawItem.id)) continue;
 
-      const isExemptFromMute = item.breaking === true || item.source === 'push';
+      const isExemptFromMute = rawItem.breaking === true || rawItem.source === 'push';
       if (
         !isExemptFromMute &&
-        matchesMuteKeywords(item.text, item.badge, config.filtering.muteKeywords)
+        matchesMuteKeywords(rawItem.text, rawItem.badge, config.filtering.muteKeywords)
       ) {
         continue;
       }
 
-      if (config.filtering.dedupeTitles && !item.oneShot && !item.replaceKey && !item.breaking) {
-        const norm = normalizeTitleForDedupe(item.text);
+      if (config.filtering.dedupeTitles && !rawItem.oneShot && !rawItem.replaceKey && !rawItem.breaking) {
+        const norm = normalizeTitleForDedupe(rawItem.text);
         if (norm.length >= 6 && existingNormalized.has(norm)) {
           continue;
         }
@@ -425,6 +435,11 @@ export class TickerHub {
           existingNormalized.add(norm);
         }
       }
+
+      const item: TickerItem =
+        rawItem.breaking && !rawItem.oneShot && rawItem.expiresAt === undefined && !rawItem.replaceKey
+          ? { ...rawItem, expiresAt: rawItem.timestamp + DEFAULT_BREAKING_ITEM_TTL_MS }
+          : rawItem;
 
       this.recordActivity(item.timestamp, 1);
       const status = this.statuses.get(item.source);
@@ -462,7 +477,12 @@ export class TickerHub {
       }
     }
 
-    if (fresh.length === 0) return;
+    if (fresh.length === 0) {
+      if (replacedAny) {
+        this.broadcast({ type: 'items:sync', payload: [...this.items] });
+      }
+      return;
+    }
 
     if (replacedAny) {
       this.broadcast({ type: 'items:sync', payload: [...this.items] });
@@ -490,6 +510,18 @@ export class TickerHub {
     if (this.history.length > MAX_HISTORY_ITEMS) {
       this.history.length = MAX_HISTORY_ITEMS;
     }
+  }
+
+  pruneExpiredItems(now = Date.now()): boolean {
+    const beforeLen = this.items.length;
+    for (let i = this.items.length - 1; i >= 0; i -= 1) {
+      const item = this.items[i]!;
+      if (isItemExpired(item, now)) {
+        this.seenIds.delete(item.id);
+        this.items.splice(i, 1);
+      }
+    }
+    return this.items.length !== beforeLen;
   }
 
   private pruneStaleItems(config: AppConfig): boolean {

@@ -936,6 +936,9 @@ describe('Additional improvements & new sources & APIs', () => {
     expect(rainAlertItem?.badge).toBe('雨雲:東京');
     expect(rainAlertItem?.text).toContain('約30分後');
     expect(rainAlertItem?.breaking).toBe(true);
+    expect(rainAlertItem?.expiresAt).toBeDefined();
+    expect(rainAlertItem!.expiresAt).toBeLessThanOrEqual(nowMs + 15 * 60_000);
+    expect(rainAlertItem!.expiresAt).toBeLessThanOrEqual(nowMs + 30 * 60_000);
 
     const jma = parseJmaWarnings(
       {
@@ -1430,6 +1433,129 @@ describe('Boot sequence configuration & /api/boot/replay', () => {
       body: JSON.stringify({ mode: 'nonexistent-mode' }),
     });
     expect(badReplay.status).toBe(400);
+
+    hub.stop();
+  });
+});
+
+describe('Alert expiration & weather alert pruning', () => {
+  it('prunes weather rain alerts and JMA warnings when cleared on subsequent polls', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cathobar-weather-prune-'));
+    tempDirs.push(dir);
+    const store = new ConfigStore(join(dir, 'config.json'));
+    const hub = new TickerHub(store);
+    await hub.init();
+
+    await hub.updateConfig({
+      activeChannel: 'weather',
+      sources: {
+        weather: {
+          enabled: true,
+          rainAlertEnabled: true,
+          rainAlertBreaking: true,
+          jmaWarningEnabled: true,
+          locations: [
+            {
+              id: 'tokyo',
+              cityName: '東京',
+              latitude: 35.67,
+              longitude: 139.65,
+              enabled: true,
+              jmaAreaCode: '130000',
+              rainAlert: true,
+              jmaWarning: true,
+            },
+          ],
+        },
+      },
+    });
+
+    let phase: 'alert' | 'clear' = 'alert';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('open-meteo.com')) {
+          const futureIso = new Date(Date.now() + 20 * 60_000).toISOString();
+          return new Response(
+            JSON.stringify({
+              current: { temperature_2m: 20, relative_humidity_2m: 60, weather_code: 2, precipitation: 0 },
+              daily: {
+                weather_code: [1, 1],
+                temperature_2m_min: [15, 14],
+                temperature_2m_max: [22, 23],
+                precipitation_probability_max: [phase === 'alert' ? 80 : 10, 10],
+              },
+              minutely_15: {
+                time: [futureIso],
+                precipitation: [phase === 'alert' ? 1.8 : 0],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('jma.go.jp')) {
+          return new Response(
+            JSON.stringify(
+              phase === 'alert'
+                ? {
+                    areaTypes: [
+                      {
+                        areas: [{ code: '1310100', warnings: [{ code: '03', status: '発表' }] }],
+                      },
+                    ],
+                  }
+                : { areaTypes: [{ areas: [{ code: '1310100', warnings: [] }] }] },
+            ),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }),
+    );
+
+    await hub.refreshSource('weather');
+    const itemsAfterAlert = hub.getState().items;
+    expect(itemsAfterAlert.some((i) => i.sourceKey === 'weather-rain:tokyo')).toBe(true);
+    expect(itemsAfterAlert.some((i) => i.sourceKey === 'weather-jma:tokyo')).toBe(true);
+
+    phase = 'clear';
+    await hub.refreshSource('weather');
+    const itemsAfterClear = hub.getState().items;
+    expect(itemsAfterClear.some((i) => i.sourceKey === 'weather-rain:tokyo')).toBe(false);
+    expect(itemsAfterClear.some((i) => i.sourceKey === 'weather-jma:tokyo')).toBe(false);
+    expect(itemsAfterClear.some((i) => i.sourceKey === 'weather:tokyo')).toBe(true);
+
+    hub.stop();
+  });
+
+  it('assigns default 15-minute TTL to persistent breaking items and prunes expired items', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cathobar-hub-ttl-'));
+    tempDirs.push(dir);
+    const store = new ConfigStore(join(dir, 'config.json'));
+    const hub = new TickerHub(store);
+    await hub.init();
+
+    const pushed = hub.pushMessage({
+      text: '緊急テスト持続メッセージ',
+      badge: 'ALERT',
+      color: '#ff2a22',
+      priority: 'high',
+      oneShot: false,
+      breaking: true,
+    });
+
+    const stored = hub.getState().items.find((i) => i.id === pushed.id);
+    expect(stored).toBeDefined();
+    expect(stored?.expiresAt).toBe(pushed.timestamp + 15 * 60_000);
+
+    // Before expiry, item remains
+    expect(hub.pruneExpiredItems(pushed.timestamp + 14 * 60_000)).toBe(false);
+    expect(hub.getState().items.some((i) => i.id === pushed.id)).toBe(true);
+
+    // After expiry, item is pruned
+    expect(hub.pruneExpiredItems(pushed.timestamp + 15 * 60_000 + 1)).toBe(true);
+    expect(hub.getState().items.some((i) => i.id === pushed.id)).toBe(false);
 
     hub.stop();
   });

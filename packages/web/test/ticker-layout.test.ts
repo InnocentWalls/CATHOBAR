@@ -10,6 +10,7 @@ import { resolveItemIcon } from '../src/engine/pixel-icons.js';
 import { generateQrMatrix, renderQrSvg } from '../src/engine/qrcode.js';
 import { computeBloomDimensions, computePersistenceDecay } from '../src/engine/renderer-gl.js';
 import { SpectrumAnalyzer } from '../src/engine/spectrum-analyzer.js';
+import { BreakingAlertController } from '../src/engine/ticker-engine.js';
 import {
   computeEffectiveChannel,
   computeEdgeAlpha,
@@ -17,6 +18,8 @@ import {
   computeRenderScale,
   computeScreenLogicalSize,
   computeStationBadgeWidth,
+  filterByChannel,
+  isItemVisible,
   resolveEffectiveScreenLayout,
   TickerLayoutEngine,
 } from '../src/engine/ticker-layout.js';
@@ -1110,5 +1113,81 @@ describe('High-refresh-rate & performance optimizations', () => {
     });
     expect(ledLong.mode).toBe('inline-scroll');
     expect(ledLong.textSize).toBeGreaterThanOrEqual(16);
+  });
+});
+
+describe('Item expiration & BreakingAlertController', () => {
+  it('excludes expired items from visibility even when breaking is true', () => {
+    const nowMs = 1_000_000;
+    const expiredBreaking: TickerItem = {
+      id: 'exp-1',
+      source: 'weather',
+      badge: '雨雲:東京',
+      text: '【雨雲接近】約10分後に雨が降り始める見込み',
+      color: '#38bdf8',
+      timestamp: nowMs - 20 * 60_000,
+      expiresAt: nowMs - 1,
+      priority: 'high',
+      oneShot: false,
+      breaking: true,
+    };
+    const activeBreaking: TickerItem = {
+      ...expiredBreaking,
+      id: 'act-1',
+      expiresAt: nowMs + 60_000,
+    };
+
+    expect(isItemVisible(expiredBreaking, 'all', undefined, nowMs)).toBe(false);
+    expect(isItemVisible(activeBreaking, 'all', undefined, nowMs)).toBe(true);
+    expect(filterByChannel([expiredBreaking, activeBreaking], 'all', undefined, nowMs)).toEqual([
+      activeBreaking,
+    ]);
+  });
+
+  it('completes breaking alerts by wall-clock time even when backgrounded, deduplicates, and drops stale queued alerts', () => {
+    const ctrl = new BreakingAlertController();
+    const makeBreaking = (id: string, expiresAt?: number): TickerItem => ({
+      id,
+      source: 'push',
+      badge: '緊急速報',
+      text: `Alert ${id}`,
+      color: '#ff2a22',
+      timestamp: 1000,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      priority: 'high',
+      oneShot: true,
+      breaking: true,
+    });
+
+    // Enqueue same ID twice -> deduplicated
+    ctrl.enqueue(makeBreaking('a1'), 10_000);
+    ctrl.enqueue(makeBreaking('a1'), 10_100);
+
+    // Start alert at t = 10_000 with 10s duration
+    const s1 = ctrl.step(10_000, true, 10);
+    expect(s1.active?.item.id).toBe('a1');
+    expect(s1.startedItem?.id).toBe('a1');
+    expect(s1.ended).toBe(false);
+
+    // Simulate tab throttled for 12s -> single tick at t = 22_000 must immediately end alert
+    const s2 = ctrl.step(22_000, true, 10);
+    expect(s2.active).toBeNull();
+    expect(s2.ended).toBe(true);
+
+    // Enqueue 7 alerts while backgrounded; cap at 5 and drop stale entries older than maxQueueAgeMs
+    for (let i = 1; i <= 7; i += 1) {
+      ctrl.enqueue(makeBreaking(`b${i}`), 30_000 + i * 100);
+    }
+    // Jump ahead 60s (> maxQueueAgeMs of 30s) -> all stale queued alerts dropped immediately
+    const s3 = ctrl.step(95_000, true, 10);
+    expect(s3.active).toBeNull();
+    expect(s3.startedItem).toBeNull();
+
+    // Fresh alerts within window play in order up to queue cap (last 5: c3..c7)
+    for (let i = 1; i <= 7; i += 1) {
+      ctrl.enqueue(makeBreaking(`c${i}`), 100_000 + i * 10);
+    }
+    const s4 = ctrl.step(101_000, true, 10);
+    expect(s4.active?.item.id).toBe('c3');
   });
 });

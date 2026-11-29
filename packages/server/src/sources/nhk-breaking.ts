@@ -219,6 +219,7 @@ export class NhkBreakingSource implements TickerSource {
           text: entry.title,
           color: '#ff3b30',
           timestamp: now,
+          expiresAt: now + maxAgeMs,
           priority: 'high',
           oneShot: false,
           breaking: shouldBreak,

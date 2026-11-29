@@ -558,6 +558,10 @@ export class RendererGL {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
+  resetPersistence(): void {
+    this.usedPersistenceLastFrame = false;
+  }
+
   dispose(): void {
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);

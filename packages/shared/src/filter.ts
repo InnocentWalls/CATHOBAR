@@ -175,12 +175,24 @@ export function isItemEnabledBySources(item: TickerItem, sources: SourcesConfig)
 }
 
 /**
+ * Returns whether a TickerItem has passed its expiration timestamp.
+ */
+export function isItemExpired(
+  item: Pick<TickerItem, 'expiresAt'>,
+  nowMs = Date.now(),
+): boolean {
+  return typeof item.expiresAt === 'number' && Number.isFinite(item.expiresAt) && item.expiresAt <= nowMs;
+}
+
+/**
  * Returns whether a TickerItem should be shown under the active channel and source toggles.
  */
 export function isItemAllowedByConfig(
   item: TickerItem,
   config: Pick<AppConfig, 'activeChannel' | 'sources'>,
+  nowMs = Date.now(),
 ): boolean {
+  if (isItemExpired(item, nowMs)) return false;
   if (item.breaking) return true;
   if (config.activeChannel === 'clock') return false;
   if (!isItemEnabledBySources(item, config.sources)) return false;

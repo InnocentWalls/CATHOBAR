@@ -1,6 +1,7 @@
 import {
   evaluateNightMode,
   isItemEnabledBySources,
+  isItemExpired,
   type ActivityBucket,
   type AppConfig,
   type BootGlyphStyle,
@@ -40,25 +41,108 @@ export interface EngineStats {
   backend: 'webgl2' | 'canvas2d';
 }
 
+const MAX_BREAKING_QUEUE_LENGTH = 5;
+
+interface QueuedBreakingAlert {
+  item: TickerItem;
+  queuedAtMs: number;
+}
+
+interface ActiveBreakingState extends ActiveBreakingAlert {
+  startedAtMs: number;
+}
+
+/**
+ * Manages breaking alert queuing, deduplication, and wall-clock expiration.
+ * Using wall-clock timestamps ensures alerts always finish on time even when browser tabs
+ * throttle requestAnimationFrame in the background.
+ */
+export class BreakingAlertController {
+  private queue: QueuedBreakingAlert[] = [];
+  private active: ActiveBreakingState | null = null;
+
+  enqueue(item: TickerItem, nowMs = Date.now()): void {
+    if (isItemExpired(item, nowMs)) return;
+    if (this.active?.item.id === item.id || this.queue.some((q) => q.item.id === item.id)) {
+      return;
+    }
+    this.queue.push({ item, queuedAtMs: nowMs });
+    if (this.queue.length > MAX_BREAKING_QUEUE_LENGTH) {
+      this.queue.shift();
+    }
+  }
+
+  clear(): void {
+    this.queue = [];
+    this.active = null;
+  }
+
+  step(
+    nowMs: number,
+    enabled: boolean,
+    durationSec: number,
+  ): { active: ActiveBreakingAlert | null; startedItem: TickerItem | null; ended: boolean } {
+    if (!enabled) {
+      const hadActive = this.active !== null;
+      this.clear();
+      return { active: null, startedItem: null, ended: hadActive };
+    }
+
+    let ended = false;
+    if (this.active) {
+      this.active.elapsedSec = Math.max(0, (nowMs - this.active.startedAtMs) / 1000);
+      if (this.active.elapsedSec >= this.active.durationSec) {
+        this.active = null;
+        ended = true;
+      }
+    }
+
+    let startedItem: TickerItem | null = null;
+    if (!this.active && this.queue.length > 0) {
+      const maxQueueAgeMs = Math.max(30_000, durationSec * 2 * 1000);
+      while (this.queue.length > 0) {
+        const next = this.queue.shift()!;
+        if (nowMs - next.queuedAtMs > maxQueueAgeMs || isItemExpired(next.item, nowMs)) {
+          continue;
+        }
+        this.active = {
+          item: next.item,
+          startedAtMs: nowMs,
+          elapsedSec: 0,
+          durationSec,
+        };
+        startedItem = next.item;
+        break;
+      }
+    }
+
+    return {
+      active: this.active,
+      startedItem,
+      ended,
+    };
+  }
+}
+
 export class TickerEngine {
   private readonly layout = new TickerLayoutEngine();
   private readonly renderer2d = new Renderer2D();
   private readonly spectrumAnalyzer = new SpectrumAnalyzer();
   private readonly rendererGl: RendererGL | null = null;
   private readonly fallbackCtx: CanvasRenderingContext2D | null = null;
+  private readonly breakingAlerts = new BreakingAlertController();
   private config: AppConfig;
   private allItems: TickerItem[] = [];
   private activity: ActivityBucket[] = [];
   private latestWeathers: TickerItem[] = [];
   private nowPlaying: NowPlayingState | null = null;
   private sensors: SensorReading[] = [];
-  private breakingQueue: TickerItem[] = [];
-  private activeBreaking: ActiveBreakingAlert | null = null;
   private activeBoot: ActiveBootSequence | null = null;
   private lanUrls: string[] = [];
   private lastEffectiveChannel: ChannelId;
   private lastEffectiveScreenLayout: EffectiveScreenLayout = 'bar';
   private rafId: number | null = null;
+  private running = false;
   private lastFrameMs = 0;
   private fpsFrames = 0;
   private fpsLastCheck = 0;
@@ -143,8 +227,7 @@ export class TickerEngine {
     );
 
     if (!config.display.breakingAlertEnabled) {
-      this.breakingQueue = [];
-      this.activeBreaking = null;
+      this.breakingAlerts.clear();
     }
 
     this.updateWeatherCache(items);
@@ -156,12 +239,13 @@ export class TickerEngine {
 
   pushItems(items: TickerItem[]): void {
     this.updateWeatherCache(items, true);
-    const eff = computeEffectiveChannel(this.config, Date.now()).channel;
+    const nowMs = Date.now();
+    const eff = computeEffectiveChannel(this.config, nowMs).channel;
 
     const normalItems: TickerItem[] = [];
     for (const item of items) {
       if (item.breaking && this.config.display.breakingAlertEnabled) {
-        this.breakingQueue.push(item);
+        this.breakingAlerts.enqueue(item, nowMs);
         if (!item.oneShot) {
           normalItems.push(item);
         }
@@ -208,17 +292,27 @@ export class TickerEngine {
   }
 
   start(): void {
-    if (this.rafId !== null) return;
+    if (this.running) return;
+    this.running = true;
     this.lastFrameMs = performance.now();
     this.fpsLastCheck = this.lastFrameMs;
     const loop = (nowMs: number) => {
-      this.tick(nowMs);
-      this.rafId = requestAnimationFrame(loop);
+      if (!this.running) return;
+      try {
+        this.tick(nowMs);
+      } catch (err) {
+        console.error('[TickerEngine] tick error:', err);
+      } finally {
+        if (this.running) {
+          this.rafId = requestAnimationFrame(loop);
+        }
+      }
     };
     this.rafId = requestAnimationFrame(loop);
   }
 
   stop(): void {
+    this.running = false;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -233,6 +327,7 @@ export class TickerEngine {
     const clampedDt = Math.min(0.1, Math.max(0, dtSec));
 
     const nowDate = new Date();
+    const nowEpochMs = nowDate.getTime();
     const night = evaluateNightMode(this.config.nightMode, nowDate);
     const display = night.active
       ? {
@@ -243,7 +338,7 @@ export class TickerEngine {
       : this.config.display;
 
     const { sources, filtering } = this.config;
-    const rotState = computeEffectiveChannel(this.config, nowDate.getTime());
+    const rotState = computeEffectiveChannel(this.config, nowEpochMs);
     const activeChannel: ChannelId = night.clockOnly ? 'clock' : rotState.channel;
 
     if (activeChannel !== this.lastEffectiveChannel) {
@@ -252,25 +347,27 @@ export class TickerEngine {
       this.layout.clearActive();
     }
 
-    // Breaking Alert queue state machine
-    if (!this.activeBreaking && this.breakingQueue.length > 0 && display.breakingAlertEnabled) {
-      const nextAlert = this.breakingQueue.shift()!;
-      this.activeBreaking = {
-        item: nextAlert,
-        elapsedSec: 0,
-        durationSec: display.breakingAlertDurationSec,
-      };
-      if (display.breakingAlertSound) {
-        playBreakingAlertChime(resolveAlertSoundKind(nextAlert), display.breakingAlertVolume);
-      }
-    } else if (this.activeBreaking) {
-      this.activeBreaking.elapsedSec += clampedDt;
-      if (this.activeBreaking.elapsedSec >= this.activeBreaking.durationSec) {
-        this.activeBreaking = null;
-      }
+    // Breaking Alert queue state machine (wall-clock timed)
+    const {
+      active: activeBreaking,
+      startedItem: startedBreakingItem,
+      ended: breakingEnded,
+    } = this.breakingAlerts.step(
+      nowEpochMs,
+      display.breakingAlertEnabled,
+      display.breakingAlertDurationSec,
+    );
+    if (startedBreakingItem && display.breakingAlertSound) {
+      playBreakingAlertChime(
+        resolveAlertSoundKind(startedBreakingItem),
+        display.breakingAlertVolume,
+      );
+    }
+    if (breakingEnded) {
+      this.rendererGl?.resetPersistence();
     }
 
-    if (this.activeBoot && !this.activeBreaking && !this.paused) {
+    if (this.activeBoot && !activeBreaking && !this.paused) {
       this.activeBoot.elapsedSec += clampedDt;
       if (this.activeBoot.elapsedSec >= this.activeBoot.durationSec) {
         this.activeBoot = null;
@@ -305,7 +402,7 @@ export class TickerEngine {
     this.renderer2d.configure(logical.width, logical.height, renderScale, display.visualMode);
 
     const spectrumSnapshot =
-      display.showSpectrumAnalyzer && !(night.blackout && !this.activeBreaking)
+      display.showSpectrumAnalyzer && !(night.blackout && !activeBreaking)
         ? this.spectrumAnalyzer.step(
             clampedDt,
             display.spectrumAudioInput,
@@ -361,9 +458,9 @@ export class TickerEngine {
 
     const spans =
       skipTickerStep ||
-      this.activeBreaking ||
+      activeBreaking ||
       this.activeBoot ||
-      (night.blackout && !this.activeBreaking)
+      (night.blackout && !activeBreaking)
         ? []
         : this.layout.step({
             dtSec: clampedDt,
@@ -399,7 +496,7 @@ export class TickerEngine {
       nowPlaying: this.nowPlaying,
       sensors: this.sensors,
       spectrum: spectrumSnapshot,
-      breakingAlert: this.activeBreaking,
+      breakingAlert: activeBreaking,
       bootSequence: this.activeBoot,
       now: nowDate,
       transparent: this.transparent,
@@ -468,16 +565,21 @@ export class TickerEngine {
   }
 
   private updateWeatherCache(items: TickerItem[], merge = false): void {
+    const nowMs = Date.now();
     const map = new Map<string, TickerItem>();
     if (merge) {
       for (const existing of this.latestWeathers) {
-        if (isItemEnabledBySources(existing, this.config.sources)) {
+        if (!isItemExpired(existing, nowMs) && isItemEnabledBySources(existing, this.config.sources)) {
           map.set(existing.replaceKey ?? existing.id, existing);
         }
       }
     }
     for (const item of items) {
-      if (item.source === 'weather' && isItemEnabledBySources(item, this.config.sources)) {
+      if (
+        item.source === 'weather' &&
+        !isItemExpired(item, nowMs) &&
+        isItemEnabledBySources(item, this.config.sources)
+      ) {
         map.set(item.replaceKey ?? item.id, item);
       }
     }

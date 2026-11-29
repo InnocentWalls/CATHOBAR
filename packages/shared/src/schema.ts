@@ -473,6 +473,7 @@ export const TickerItemSchema = z.object({
   text: z.string(),
   color: z.string(),
   timestamp: z.number(),
+  expiresAt: z.number().optional(),
   priority: z.enum(['normal', 'high']).default('normal'),
   oneShot: z.boolean().default(false),
   breaking: z.boolean().default(false),

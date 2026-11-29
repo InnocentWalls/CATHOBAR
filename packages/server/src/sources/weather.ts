@@ -216,6 +216,7 @@ export function parseOpenMeteoForecast(
           text: `【雨雲接近】約${diffMin}分後に雨が降り始める見込み (${mm.toFixed(1)}mm/15分)`,
           color: '#38bdf8',
           timestamp: nowMs,
+          expiresAt: Math.min(tMs, nowMs + Math.min(diffMin, 15) * 60_000),
           priority: 'high',
           oneShot: false,
           breaking: options.rainAlertBreaking,
@@ -429,6 +430,8 @@ export class WeatherSource implements TickerSource {
         ...rainAlertItem,
         breaking: rainAlertItem.breaking && canBreak,
       });
+    } else {
+      this.ctx.retainSourceKeyItems(`weather-rain:${loc.id}`, new Set());
     }
 
     const areaCode = loc.jmaAreaCode?.trim();
@@ -445,6 +448,8 @@ export class WeatherSource implements TickerSource {
           this.prevWarningsByLoc.set(loc.id, activeLabels);
           if (item) {
             out.push(item);
+          } else {
+            this.ctx.retainSourceKeyItems(`weather-jma:${loc.id}`, new Set());
           }
         }
       } catch {

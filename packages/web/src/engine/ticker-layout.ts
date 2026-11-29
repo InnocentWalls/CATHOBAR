@@ -1,5 +1,6 @@
 import {
   isItemEnabledBySources,
+  isItemExpired,
   sourceMatchesChannel,
   type AppConfig,
   type ChannelId,
@@ -266,6 +267,7 @@ export class TickerLayoutEngine {
   private danmakuSlotCursor = 0;
   private shinkansenState: ShinkansenState | null = null;
   private lastTickerWidth = 320;
+  private lastExpiryPruneMs = 0;
   private cachedGroupedPool: {
     buckets: Map<TickerSourceId, { weight: number; items: TickerItem[] }>;
     totalWeight: number;
@@ -376,6 +378,11 @@ export class TickerLayoutEngine {
 
     this.activeChannel = activeChannel;
     this.lastTickerWidth = tickerWidth;
+    const nowMs = Date.now();
+    if (nowMs - this.lastExpiryPruneMs >= 1000) {
+      this.lastExpiryPruneMs = nowMs;
+      this.pruneExpired(nowMs);
+    }
     const clampedDt = paused ? 0 : Math.min(0.1, Math.max(0, dtSec));
 
     if (visualMode === 'split-flap') {
@@ -855,6 +862,31 @@ export class TickerLayoutEngine {
     return item;
   }
 
+  private pruneExpired(nowMs: number): void {
+    const prevPoolLen = this.pool.length;
+    if (prevPoolLen > 0) {
+      this.pool = this.pool.filter((item) => !isItemExpired(item, nowMs));
+      if (this.pool.length !== prevPoolLen) {
+        this.cachedGroupedPool = null;
+        if (this.poolCursor >= this.pool.length) {
+          this.poolCursor = 0;
+        }
+      }
+    }
+    if (this.priorityQueue.length > 0) {
+      this.priorityQueue = this.priorityQueue.filter((item) => !isItemExpired(item, nowMs));
+    }
+    if (this.spans.length > 0) {
+      this.spans = this.spans.filter((span) => !isItemExpired(span.item, nowMs));
+    }
+    if (this.splitFlapRows.length > 0) {
+      this.splitFlapRows = this.splitFlapRows.filter((row) => !isItemExpired(row.item, nowMs));
+    }
+    if (this.shinkansenState && isItemExpired(this.shinkansenState.span.item, nowMs)) {
+      this.shinkansenState = null;
+    }
+  }
+
   private pruneExitedSpans(minRightEdge: number): void {
     for (let i = 0; i < this.spans.length; i += 1) {
       const s = this.spans[i]!;
@@ -915,7 +947,9 @@ export function isItemVisible(
   item: TickerItem,
   activeChannel: ChannelId,
   sources?: SourcesConfig,
+  nowMs = Date.now(),
 ): boolean {
+  if (isItemExpired(item, nowMs)) return false;
   if (item.breaking) return true;
   if (activeChannel === 'clock') return false;
   if (sources && !isItemEnabledBySources(item, sources)) return false;
@@ -926,7 +960,8 @@ export function filterByChannel(
   items: TickerItem[],
   activeChannel: ChannelId,
   sources?: SourcesConfig,
+  nowMs = Date.now(),
 ): TickerItem[] {
   if (activeChannel === 'clock') return [];
-  return items.filter((item) => isItemVisible(item, activeChannel, sources));
+  return items.filter((item) => isItemVisible(item, activeChannel, sources, nowMs));
 }
